@@ -32,6 +32,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun RegisterScreen(
     onRegisterComplete: (String, String) -> Unit,
+    onGoogleExitoso: () -> Unit,
     onBackClick: () -> Unit
 ) {
     var name by remember { mutableStateOf("") }
@@ -240,6 +241,10 @@ fun RegisterScreen(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            // Crear la cuenta (o entrar, si ya existe) con Google, solo si la app se compiló con GOOGLE_CLIENT_ID
+            BotonGoogle(onLoginExitoso = onGoogleExitoso, habilitado = !isLoading)
         }
     }
 }

@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -104,7 +105,11 @@ fun NotificationsScreen(
     var loadingNotifications by remember { mutableStateOf(true) }
 
     // Avisos que envía el teléfono del niño (servidor), consultados al abrir y cada 15 s; al verlos se marcan como leídos
-    LaunchedEffect(padreId) {
+    // Solo mientras la pantalla está a la vista (RESUMED): con la app en segundo plano NO se consulta ni se marca nada
+    // como leído, para que el servicio de avisos pueda notificar los nuevos.
+    val ciclo = androidx.compose.ui.platform.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(padreId, ciclo) {
+        ciclo.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) {
         while (true) {
             val avisos = withContext(Dispatchers.IO) { com.example.upad.data.LocalDataManager.obtenerAvisos() }
             loadingNotifications = false
@@ -129,6 +134,7 @@ fun NotificationsScreen(
                 if (avisos.any { !it.leida }) com.example.upad.data.LocalDataManager.marcarAvisosLeidos()
             }
             delay(15_000L)
+        }
         }
     }
 

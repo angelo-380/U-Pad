@@ -14,6 +14,10 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!-- Servicios en primer plano: ubicación del niño (zona segura) y consulta de avisos del padre -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
 
     <application
         android:name=".UPadApplication"
@@ -37,6 +41,20 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".child.ServicioUbicacionNino"
+            android:exported="false"
+            android:foregroundServiceType="location" />
+
+        <service
+            android:name=".dashboard.ServicioAvisosPadre"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Consulta periódica de los avisos de seguridad del hijo (salida de la zona segura), sin servicio push" />
+        </service>
 
         <receiver
             android:name=".widget.ParentRoutineWidgetProvider"

@@ -82,8 +82,9 @@ class MainActivity : AppCompatActivity() {
     private var pendingLanguage = ""
 
     private var ordenBloqueoPadreActiva by mutableStateOf(false)
+    /** Se tocó una notificación de aviso: abrir la lista de avisos cuando la sesión esté lista. */
+    private var abrirAvisosPendiente by mutableStateOf(false)
     private var kioscoListener: ListenerRegistration? = null
-    private var notificationsListener: ListenerRegistration? = null
     private var escuchasPadreDe: String? = null
     private var parentPremiumListener: ListenerRegistration? = null
     private val listenerStartTime = System.currentTimeMillis()
@@ -93,7 +94,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
 
         createNotificationChannel()
-        requestNotificationPermission()
+        procesarIntent(intent)
 
         val deviceId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
 
@@ -149,6 +150,8 @@ class MainActivity : AppCompatActivity() {
                     isPremiumListo = isPremiumUser != null,
                     onCambiarEstadoSistema = ::gestionarRestriccionesSistema,
                     onSesionPadreLista = { uid -> asegurarEscuchasPadre(uid, routineViewModel) },
+                    abrirAvisos = abrirAvisosPendiente,
+                    onAvisosAbiertos = { abrirAvisosPendiente = false },
                     onRouteChanged = { route ->
                         currentRoute = route
                         if (pendingLanguage.isNotEmpty() && esRutaSeguraParaIdioma(route)) {
@@ -231,6 +234,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        procesarIntent(intent)
+    }
+
+    private fun procesarIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(com.example.upad.dashboard.ServicioAvisosPadre.EXTRA_ABRIR_AVISOS, false) == true) {
+            abrirAvisosPendiente = true
+            intent.removeExtra(com.example.upad.dashboard.ServicioAvisosPadre.EXTRA_ABRIR_AVISOS)
+        }
+    }
+
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val name = "Notificaciones de Rutina"
@@ -262,97 +278,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Avisos del niño para el padre (GET /api/v1/notificaciones cada 15 s): la primera consulta solo marca el punto
-     * de partida; después, cada aviso nuevo sin leer se muestra como notificación del sistema.
+     * Sesión de padre lista (una vez por cuenta): pide el permiso de notificaciones, arranca el servicio en primer plano
+     * que consulta los avisos cada 15 s (funciona con la app cerrada) y la escucha del plan.
      */
-    /** Arranca (una vez por cuenta) la consulta de avisos y la escucha del plan del padre con sesión. */
     private fun asegurarEscuchasPadre(userId: String, routineViewModel: RoutineViewModel) {
         if (userId.isEmpty() || userId == com.example.upad.data.LocalDataManager.SIN_SESION) return
         if (userId == escuchasPadreDe) return
         escuchasPadreDe = userId
-        iniciarEscuchaNotificacionesPadre(userId)
+        requestNotificationPermission()
+        com.example.upad.dashboard.ServicioAvisosPadre.iniciar(this)
         iniciarEscuchaPremiumPadre(userId, routineViewModel)
-    }
-
-    private fun iniciarEscuchaNotificacionesPadre(userId: String) {
-        notificationsListener?.remove()
-        if (userId.isEmpty() || userId == com.example.upad.data.LocalDataManager.SIN_SESION) return
-
-        val ldm = com.example.upad.data.LocalDataManager
-        var activo = true
-        kotlin.concurrent.thread(isDaemon = true, name = "upad-avisos-padre") {
-            while (activo) {
-                // Marca guardada en el teléfono: avisos ya notificados (sobrevive a cerrar la app).
-                val marca = ldm.getUltimoAvisoNotificado(userId)
-                val avisos = ldm.obtenerAvisos(if (marca > 0L) ldm.fechaIso(marca) else null)
-                if (avisos == null) {
-                    android.util.Log.w("UPadAvisos", "No se pudieron consultar los avisos")
-                } else {
-                    val maxima = avisos.maxOfOrNull { it.creadoEnMs } ?: 0L
-                    if (marca == 0L) {
-                        // Primera vez en este teléfono: no se notifica el historial, solo lo posterior.
-                        ldm.setUltimoAvisoNotificado(userId, maxOf(maxima, 1L))
-                    } else {
-                        val nuevos = avisos.filter { !it.leida && it.creadoEnMs > marca }.sortedBy { it.creadoEnMs }
-                        android.util.Log.d("UPadAvisos", "Avisos recibidos: ${avisos.size}, nuevos sin leer: ${nuevos.size}")
-                        if (nuevos.isNotEmpty()) {
-                            runOnUiThread { nuevos.forEach { mostrarNotificacionLocal(it.titulo, it.descripcion) } }
-                        }
-                        if (maxima > marca) ldm.setUltimoAvisoNotificado(userId, maxima)
-                    }
-                }
-                try {
-                    // Cada 15 s: el aviso de salida de la zona segura (bloque W) llega en unos 25 s como máximo
-                    Thread.sleep(15_000L)
-                } catch (e: InterruptedException) {
-                    break
-                }
-            }
-        }
-        notificationsListener = ListenerRegistration { activo = false }
-    }
-
-    private fun mostrarNotificacionLocal(title: String, description: String) {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-        }
-        val pendingIntent = android.app.PendingIntent.getActivity(
-            this,
-            0,
-            intent,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                android.app.PendingIntent.FLAG_IMMUTABLE or android.app.PendingIntent.FLAG_UPDATE_CURRENT
-            } else {
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT
-            }
-        )
-
-        val builder = androidx.core.app.NotificationCompat.Builder(this, "upad_notifications_channel")
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(title)
-            .setContentText(description)
-            .setPriority(androidx.core.app.NotificationCompat.PRIORITY_HIGH)
-            .setContentIntent(pendingIntent)
-            .setAutoCancel(true)
-
-        with(androidx.core.app.NotificationManagerCompat.from(this)) {
-            try {
-                val hasPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    androidx.core.content.ContextCompat.checkSelfPermission(
-                        this@MainActivity,
-                        android.Manifest.permission.POST_NOTIFICATIONS
-                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-                } else {
-                    true
-                }
-
-                if (hasPermission) {
-                    notify((System.currentTimeMillis() % 100000).toInt(), builder.build())
-                }
-            } catch (e: SecurityException) {
-                e.printStackTrace()
-            }
-        }
     }
 
     private fun iniciarEscuchaPremiumPadre(userId: String, routineViewModel: RoutineViewModel) {
@@ -368,7 +303,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         kioscoListener?.remove()
-        notificationsListener?.remove()
         parentPremiumListener?.remove()
     }
 
@@ -399,6 +333,8 @@ fun UPadNavigation(
     isPremiumListo: Boolean,
     onCambiarEstadoSistema: (Boolean) -> Unit,
     onSesionPadreLista: (String) -> Unit,
+    abrirAvisos: Boolean,
+    onAvisosAbiertos: () -> Unit,
     onRouteChanged: (String) -> Unit
 ) {
     val navController = rememberNavController()
@@ -411,6 +347,17 @@ fun UPadNavigation(
     val estaEnSeccionNiño = rutaActual.startsWith("child_")
 
     LaunchedEffect(rutaActual) { onRouteChanged(rutaActual) }
+
+    // Se tocó una notificación de aviso: se abre la lista cuando el padre ya está en su panel (con sesión)
+    LaunchedEffect(abrirAvisos, rutaActual) {
+        if (!abrirAvisos) return@LaunchedEffect
+        if (!com.example.upad.data.LocalDataManager.isLoggedIn()) {
+            onAvisosAbiertos()
+        } else if (rutaActual == "parent_dashboard") {
+            onAvisosAbiertos()
+            navController.navigate("notifications")
+        }
+    }
 
     // Si el servidor rechaza el token (cuenta borrada o desactivada, sesión vencida), se vuelve a la bienvenida.
     // El teléfono del niño no usa sesión, así que no se le saca de su pantalla.
@@ -425,7 +372,7 @@ fun UPadNavigation(
 
     // Ubicación del niño en tiempo real mientras su app esté abierta (cualquier pantalla del niño)
     val niñoVinculado by routineViewModel.estaVinculado.collectAsState()
-    com.example.upad.child.EnvioUbicacionNino(activo = estaEnSeccionNiño && niñoVinculado, routineViewModel = routineViewModel)
+    com.example.upad.child.EnvioUbicacionNino(activo = estaEnSeccionNiño && niñoVinculado)
 
     LaunchedEffect(bloqueoActivo, estaEnSeccionNiño) {
         if (bloqueoActivo && estaEnSeccionNiño) onCambiarEstadoSistema(true)
@@ -526,6 +473,12 @@ fun UPadNavigation(
                 composable("register") {
                     RegisterScreen(
                         onRegisterComplete = { _, _ -> navController.navigate("subscription_plans") },
+                        // Con Google la cuenta ya queda lista (como tutor): va directo al panel, sin elegir plan
+                        onGoogleExitoso = {
+                            navController.navigate("parent_dashboard") {
+                                popUpTo(navController.graph.id) { inclusive = true }
+                            }
+                        },
                         onBackClick = { navController.popBackStack() }
                     )
                 }

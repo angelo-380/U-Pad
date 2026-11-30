@@ -9,6 +9,7 @@ import com.example.upad.UPadApplication
 import com.example.upad.viewmodel.TaskItem
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import org.json.JSONObject
@@ -70,6 +71,14 @@ data class LocalEmotionRecord(
     val dia: String,
     val timestamp: Long = System.currentTimeMillis()
 )
+
+/** Resultado de entrar o registrarse con Google. */
+sealed class ResultadoGoogle {
+    data class Entro(val usuario: LocalUser) : ResultadoGoogle()
+    /** La cuenta de Google no existe en U-Pad: falta crearla (con el código de institución opcional). */
+    data class NuevaCuenta(val email: String?) : ResultadoGoogle()
+    data class Error(val codigo: String?, val mensaje: String) : ResultadoGoogle()
+}
 
 /** Aviso del teléfono del niño para su padre, tal como lo guarda el servidor. */
 data class AvisoPadre(
@@ -135,6 +144,8 @@ object LocalDataManager {
     private const val KEY_ROUTINES_PREFIX = "ROUTINE_"
     private const val KEY_REINFORCEMENTS_PREFIX = "REINFORCE_"
     private const val KEY_DEVICES_MAP = "DEVICES_MAP"
+    private const val KEY_UBICACION_NINO_ACTIVA = "UBICACION_NINO_ACTIVA"
+    private const val KEY_PERMISO_SEGUNDO_PLANO_PEDIDO = "PERMISO_SEGUNDO_PLANO_PEDIDO"
     private const val KEY_PAIRING_CODES = "PAIRING_CODES"
     private const val KEY_OFFLINE_HASH_PREFIX = "OFFLINE_HASH_"
     private const val KEY_SERVER_IP = "SERVER_IP"
@@ -403,23 +414,32 @@ object LocalDataManager {
      * Entrar con Google: el token de Google se valida en el backend (POST /api/auth/google). Si la cuenta
      * no existe, se registra como tutor (sin organización) con POST /api/auth/google/registro.
      */
-    fun loginWithGoogle(idToken: String): Result<LocalUser> {
+    /**
+     * Entra con la credencial (ID token) de Google: POST /api/auth/google. Si la cuenta no existe devuelve
+     * [ResultadoGoogle.NuevaCuenta] (la app pregunta el código de institución y llama a [registrarConGoogle]).
+     */
+    fun loginGoogle(idToken: String): ResultadoGoogle {
         val r = httpRequest("POST", "/api/auth/google", JSONObject().put("credential", idToken))
-            ?: return Result.failure(Exception(MENSAJE_SIN_CONEXION))
-        if (!r.ok) return Result.failure(Exception(r.mensaje("No se pudo iniciar sesión con Google.")))
+            ?: return ResultadoGoogle.Error(null, MENSAJE_SIN_CONEXION)
+        if (!r.ok) return ResultadoGoogle.Error(r.codigoError(), r.mensaje("No se pudo iniciar sesión con Google."))
 
         val data = r.data() as? Map<*, *>
         if (data?.get("requiereRegistro") == true) {
-            val cuerpo = JSONObject().put("credential", idToken).put("rol", "tutor")
-            val registro = httpRequest("POST", "/api/auth/google/registro", cuerpo)
-                ?: return Result.failure(Exception(MENSAJE_SIN_CONEXION))
-            if (!registro.ok) return Result.failure(Exception(registro.mensaje("No se pudo crear la cuenta con Google.")))
-            val user = guardarSesion(registro.data() as? Map<*, *>, "")
-                ?: return Result.failure(Exception("Respuesta inesperada del servidor."))
-            return Result.success(user)
+            return ResultadoGoogle.NuevaCuenta(((data["perfil"] as? Map<*, *>)?.get("email")) as? String)
         }
-        val user = guardarSesion(data, "") ?: return Result.failure(Exception("Respuesta inesperada del servidor."))
-        return Result.success(user)
+        val user = guardarSesion(data, "") ?: return ResultadoGoogle.Error(null, "Respuesta inesperada del servidor.")
+        return ResultadoGoogle.Entro(user)
+    }
+
+    /** Crea la cuenta (como tutor) de una cuenta de Google nueva; `codigoInstitucion` es opcional. */
+    fun registrarConGoogle(idToken: String, codigoInstitucion: String): ResultadoGoogle {
+        val cuerpo = JSONObject().put("credential", idToken).put("rol", "tutor")
+        if (codigoInstitucion.isNotBlank()) cuerpo.put("codigoOrganizacion", codigoInstitucion.trim())
+        val r = httpRequest("POST", "/api/auth/google/registro", cuerpo)
+            ?: return ResultadoGoogle.Error(null, MENSAJE_SIN_CONEXION)
+        if (!r.ok) return ResultadoGoogle.Error(r.codigoError(), r.mensaje("No se pudo crear la cuenta con Google."))
+        val user = guardarSesion(r.data() as? Map<*, *>, "") ?: return ResultadoGoogle.Error(null, "Respuesta inesperada del servidor.")
+        return ResultadoGoogle.Entro(user)
     }
 
     fun logout() {
@@ -428,6 +448,19 @@ object LocalDataManager {
             .remove("LOCAL_USER_UID")
             .remove("AUTH_TOKEN")
             .apply()
+        // Que Google no vuelva a entrar solo con la última cuenta: la próxima vez se elige la cuenta
+        try {
+            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                try {
+                    androidx.credentials.CredentialManager.create(UPadApplication.appContext)
+                        .clearCredentialState(androidx.credentials.ClearCredentialStateRequest())
+                } catch (e: Exception) {
+                    Log.d(TAG, "clearCredentialState: ${e.message}")
+                }
+            }
+        } catch (e: Exception) {
+            Log.d(TAG, "No se pudo limpiar la credencial de Google: ${e.message}")
+        }
         Log.d(TAG, "Sesión cerrada")
     }
 
@@ -995,6 +1028,17 @@ object LocalDataManager {
         notificarHijosDelPadre(parentId)
     }
 
+    /**
+     * Envía la ubicación del niño al servidor (POST .../telemetry) y espera la respuesta. Devuelve el código HTTP,
+     * o -1 si no hubo conexión. Se llama fuera del hilo principal (lo usa el servicio de ubicación).
+     * `accuracy` (metros) permite al servidor ignorar lecturas imprecisas al decidir si salió de la zona segura.
+     */
+    fun enviarUbicacionAlServidor(deviceId: String, lat: Double, lng: Double, accuracy: Float? = null): Int {
+        val cuerpo = JSONObject().put("latitude", lat).put("longitude", lng)
+        if (accuracy != null && accuracy >= 0f) cuerpo.put("accuracy", accuracy.toDouble())
+        return httpRequest("POST", "/api/v1/devices/${enc(deviceId)}/telemetry", cuerpo)?.codigo ?: -1
+    }
+
     /** Ubicación del niño: se guarda en el teléfono y se envía al servidor (POST .../telemetry). */
     fun updateDeviceLocation(deviceId: String, lat: Double, lng: Double) {
         val current = getAllDevices()[deviceId] ?: LocalChildDevice(deviceId = deviceId)
@@ -1005,10 +1049,18 @@ object LocalDataManager {
             deviceListeners[deviceId]?.forEach { it.invoke(updated) }
         }
 
-        kotlin.concurrent.thread {
-            httpRequest("POST", "/api/v1/devices/${enc(deviceId)}/telemetry", JSONObject().put("latitude", lat).put("longitude", lng))
-        }
+        kotlin.concurrent.thread { enviarUbicacionAlServidor(deviceId, lat, lng) }
     }
+
+    /** Marca (en el teléfono) si el servicio de ubicación del niño debe seguir activo tras un reinicio del sistema. */
+    var ubicacionNinoActiva: Boolean
+        get() = prefs.getBoolean(KEY_UBICACION_NINO_ACTIVA, false)
+        set(valor) { prefs.edit().putBoolean(KEY_UBICACION_NINO_ACTIVA, valor).apply() }
+
+    /** Si ya se mostró la explicación del permiso de ubicación «todo el tiempo» (se pide una sola vez). */
+    var permisoSegundoPlanoPedido: Boolean
+        get() = prefs.getBoolean(KEY_PERMISO_SEGUNDO_PLANO_PEDIDO, false)
+        set(valor) { prefs.edit().putBoolean(KEY_PERMISO_SEGUNDO_PLANO_PEDIDO, valor).apply() }
 
     fun getDevicesForParent(parentId: String): List<LocalChildDevice> {
         return getAllDevices().values.filter { it.padreId == parentId }

@@ -199,6 +199,10 @@ fun LoginScreen(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            // Entrar con Google (solo si la app se compiló con GOOGLE_CLIENT_ID): con sesión iniciada va al panel
+            BotonGoogle(onLoginExitoso = { onLoginClick("", "") }, habilitado = !isLoading)
         }
 
         TextButton(
