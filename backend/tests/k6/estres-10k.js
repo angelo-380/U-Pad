@@ -5,9 +5,9 @@
  *   1. se registra (tutor, correo @carga.upad.test y contraseña aleatoria en memoria);
  *   2. inicia sesión;
  *   3. crea una rutina con 2 pasos y sus minutos;
- *   4. borra su cuenta (DELETE /api/auth/me): en la base no queda nada.
- *      Con CONSERVAR=1 se salta este paso: los usuarios y sus rutinas QUEDAN en la base y se ven en el panel del
- *      developer (Gestión de Cuentas y Rutinas). Después se limpian con la limpieza de cuentas de prueba (@carga.upad.test).
+ *   4. SE QUEDA en la base (por defecto): los usuarios y sus rutinas se ven en el panel del developer (Gestión de
+ *      Cuentas y Rutinas). Después se limpian con la limpieza de cuentas de prueba (@carga.upad.test).
+ *      Con BORRAR=1 cada usuario borra su cuenta al terminar (DELETE /api/auth/me) y en la base no queda nada.
  *
  * Por qué no son 10 segundos: registrar e iniciar sesión cifran la contraseña con PBKDF2 (100 000 rondas, sha512),
  * y borrar la cuenta la vuelve a comprobar. Son 30 000 cifrados de unos 15 ms de CPU cada uno (medido en un Mac M);
@@ -15,7 +15,8 @@
  * bajar las rondas para «ganar» la prueba debilitaría todas las cuentas. La prueba mide el tiempo real y exige 0 fallos.
  *
  * Variables (-e NOMBRE=valor): BASE_URL, USUARIOS (10000), VUS (200), MAX_MIN (15, minutos máximos), RESUMEN,
- * CONSERVAR (1 = no borrar las cuentas al terminar; por defecto se borran).
+ * BORRAR (1 = cada usuario borra su cuenta al terminar; por defecto las cuentas se conservan). CONSERVAR=1 se admite
+ * por compatibilidad y no cambia nada: conservar ya es lo normal.
  * El límite de registros e inicios de sesión del backend (RATE_LIMIT_AUTH_MAX, 50 000 cada 15 min por IP por defecto)
  * debe admitir 3 peticiones por usuario: 30 000 para 10 000 usuarios.
  */
@@ -28,7 +29,7 @@ import { BASE, describirError, encabezados, resumen } from './comun.js';
 const USUARIOS = Number(__ENV.USUARIOS || 10000);
 const VUS = Math.min(Number(__ENV.VUS || 200), USUARIOS);
 const MAX_MIN = Number(__ENV.MAX_MIN || 15);
-const CONSERVAR = ['1', 'true', 'si'].includes(String(__ENV.CONSERVAR || '').toLowerCase());
+const BORRAR = ['1', 'true', 'si'].includes(String(__ENV.BORRAR || '').toLowerCase());
 const JSON_HEADERS = { 'Content-Type': 'application/json' };
 
 const usuariosCompletos = new Counter('usuarios_completos');
@@ -63,7 +64,11 @@ export function setup() {
     fail(`El backend no responde en ${BASE}/health (${describirError(salud)}). Local: cd backend && npm run dev`);
   }
   console.log(`[k6] ${USUARIOS} usuarios con ${VUS} usuarios virtuales contra ${BASE} (máximo ${MAX_MIN} min).`);
-  if (CONSERVAR) console.log('[k6] CONSERVAR=1: las cuentas y rutinas NO se borran; quedarán en la base (correo @carga.upad.test).');
+  console.log(
+    BORRAR
+      ? '[k6] BORRAR=1: cada usuario borra su cuenta al terminar; en la base no quedará nada.'
+      : '[k6] Las cuentas y rutinas SE CONSERVAN en la base (correo @carga.upad.test) para verlas en el panel del developer.'
+  );
   return { inicio: Date.now() };
 }
 
@@ -115,7 +120,7 @@ export default function () {
     return fallo('crear rutina', rutina);
   }
 
-  if (!CONSERVAR) {
+  if (BORRAR) {
     const borrado = http.del(`${BASE}/api/auth/me`, JSON.stringify({ password }), {
       headers: encabezados(token),
       tags: { name: 'DELETE /api/auth/me' },
@@ -130,7 +135,7 @@ export default function () {
 export function teardown(data) {
   const segundos = (Date.now() - data.inicio) / 1000;
   console.log(`[k6] Tiempo total de los ${USUARIOS} usuarios: ${segundos.toFixed(1)} s (${(USUARIOS / segundos).toFixed(1)} usuarios/s).`);
-  if (CONSERVAR) {
+  if (!BORRAR) {
     console.log(`[k6] Quedaron en la base las cuentas @carga.upad.test (y sus rutinas): míralas en el panel del developer. Bórralas al terminar.`);
   }
 }
