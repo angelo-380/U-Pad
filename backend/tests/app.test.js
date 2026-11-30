@@ -11,8 +11,8 @@ import app from '../src/app.js';
 import { signToken } from '../src/utils/jwt.js';
 import { secretosFaltantes, SECRETOS_OBLIGATORIOS } from '../src/config/secretos.js';
 import { limitePairingLink, limiteTelemetria, limiteEstadoDispositivo, limiteNotificaciones, limiteCumplimiento, limiteCumplimientoDia, LIMITES_DISPOSITIVOS } from '../src/routes/deviceRoutes.js';
-import { TIPOS_NOTIFICACION, MAX_LISTADO, DIAS_RETENCION } from '../src/services/notificacionesService.js';
-import { establecerVerificadorGoogle } from '../src/utils/googleVerifier.js';
+import { TIPOS_NOTIFICACION, MAX_LISTADO, DIAS_RETENCION, notificacionesService } from '../src/services/notificacionesService.js';
+import { establecerVerificadorGoogle, establecerFabricaClienteOAuth, googleClientIds } from '../src/utils/googleVerifier.js';
 import { limiteBorrarCuenta } from '../src/routes/authRoutes.js';
 import { descripcionPersistencia } from '../src/config/persistencia.js';
 import { crearAlmacenGcs, crearAlmacenLocal, establecerAlmacenBackups } from '../src/services/almacenBackups.js';
@@ -2220,9 +2220,9 @@ describe('=== SUITE DE PRUEBAS OBLIGATORIAS: U-PAD BACKEND (ENTREGA 25%) ===', (
     const correo = () => `test-${TIMESTAMP}-g-${crypto.randomUUID().slice(0, 8)}@gmail.test`;
 
     beforeAll(() => {
-      establecerVerificadorGoogle(async (credential, audiencia) => {
+      establecerVerificadorGoogle(async (credential, audiencias) => {
         const payload = credenciales.get(credential);
-        if (!payload || payload.aud !== audiencia) throw new Error('token de Google inválido');
+        if (!payload || !audiencias.includes(payload.aud)) throw new Error('token de Google inválido');
         return payload;
       });
     });
@@ -2341,6 +2341,86 @@ describe('=== SUITE DE PRUEBAS OBLIGATORIAS: U-PAD BACKEND (ENTREGA 25%) ===', (
       const desactivada = await request(app).post('/api/auth/google').send({ credential: credencialGoogle({ email, sub }) });
       expect(desactivada.status).toBe(403);
       expect(desactivada.body.errors.code).toBe('ACCOUNT_INACTIVE');
+    });
+
+    test('GOOGLE_CLIENT_ID admite varios IDs: la web recibe el primero y todos valen como audiencia', async () => {
+      const ANDROID = `android-${TIMESTAMP}.apps.googleusercontent.com`;
+      process.env.GOOGLE_CLIENT_ID = ` ${CLIENT_ID} , ${ANDROID},, `;
+      expect(googleClientIds()).toEqual([CLIENT_ID, ANDROID]);
+      expect((await request(app).get('/api/auth/config')).body.data).toEqual({ googleClientId: CLIENT_ID });
+
+      const credential = `cred_${crypto.randomUUID()}`;
+      credenciales.set(credential, { sub: `g_${crypto.randomUUID()}`, email: correo(), name: 'Otra audiencia', email_verified: true, aud: ANDROID });
+      const res = await request(app).post('/api/auth/google').send({ credential });
+      expect(res.status).toBe(200);
+      expect(res.body.data.requiereRegistro).toBe(true);
+    });
+
+    test('una credencial de otro client ID (otra audiencia) se rechaza con 401', async () => {
+      const credential = `cred_${crypto.randomUUID()}`;
+      credenciales.set(credential, { sub: `g_${crypto.randomUUID()}`, email: correo(), name: 'Ajena', email_verified: true, aud: 'otro-proyecto.apps.googleusercontent.com' });
+      const res = await request(app).post('/api/auth/google').send({ credential });
+      expect(res.status).toBe(401);
+      expect(res.body.errors.code).toBe('GOOGLE_TOKEN_INVALIDO');
+    });
+
+    test('credencial ausente o vacía: 400 GOOGLE_CREDENCIAL_REQUERIDA', async () => {
+      for (const body of [{}, { credential: '' }, { credential: '   ' }, { credential: 123 }]) {
+        const res = await request(app).post('/api/auth/google').send(body);
+        expect(res.status).toBe(400);
+        expect(res.body.errors.code).toBe('GOOGLE_CREDENCIAL_REQUERIDA');
+      }
+    });
+
+    test('el correo se guarda en minúsculas, el nombre se recorta a 100 caracteres y registrarse dos veces da 409', async () => {
+      const email = correo();
+      const sub = `g_${crypto.randomUUID()}`;
+      const credential = () => credencialGoogle({ email: email.toUpperCase(), sub, name: `  ${'N'.repeat(150)}  ` });
+      const res = await request(app).post('/api/auth/google/registro').send({ credential: credential(), rol: 'tutor' });
+      expect(res.status).toBe(201);
+      expect(res.body.data.usuario.email).toBe(email);
+      expect(res.body.data.usuario.nombre).toHaveLength(100);
+
+      const otraVez = await request(app).post('/api/auth/google/registro').send({ credential: credential(), rol: 'tutor' });
+      expect(otraVez.status).toBe(409);
+      expect(otraVez.body.errors.code).toBe('GOOGLE_YA_REGISTRADO');
+    });
+
+    test('registro sin rol cae a empresario y pide el nombre de la institución; un tutor sin código queda sin organización', async () => {
+      const sinRol = await request(app).post('/api/auth/google/registro').send({ credential: credencialGoogle({ email: correo() }) });
+      expect(sinRol.status).toBe(400);
+      expect(sinRol.body.errors.code).toBe('NOMBRE_INSTITUCION_REQUERIDO');
+
+      const tutor = await request(app).post('/api/auth/google/registro').send({ credential: credencialGoogle({ email: correo() }), rol: 'tutor' });
+      expect(tutor.status).toBe(201);
+      expect(tutor.body.data.usuario.organizacionId).toBeNull();
+    });
+
+    test('el verificador real pasa la lista de audiencias a verifyIdToken de la librería de Google', async () => {
+      const ANDROID = `android-${TIMESTAMP}.apps.googleusercontent.com`;
+      process.env.GOOGLE_CLIENT_ID = `${CLIENT_ID},${ANDROID}`;
+      const llamadas = [];
+      establecerVerificadorGoogle(null);
+      establecerFabricaClienteOAuth((id) => ({
+        id,
+        verifyIdToken: async (opciones) => {
+          llamadas.push({ id, ...opciones });
+          return { getPayload: () => ({ sub: 'g_real', email: 'Real@Gmail.test', email_verified: true, name: 'Real' }) };
+        },
+      }));
+      try {
+        const res = await request(app).post('/api/auth/google').send({ credential: 'token-de-google' });
+        expect(res.status).toBe(200);
+        expect(res.body.data.perfil).toEqual({ nombre: 'Real', email: 'real@gmail.test' });
+        expect(llamadas).toEqual([{ id: CLIENT_ID, idToken: 'token-de-google', audience: [CLIENT_ID, ANDROID] }]);
+      } finally {
+        establecerFabricaClienteOAuth(null);
+        establecerVerificadorGoogle(async (credential, audiencias) => {
+          const payload = credenciales.get(credential);
+          if (!payload || !audiencias.includes(payload.aud)) throw new Error('token de Google inválido');
+          return payload;
+        });
+      }
     });
   });
 
@@ -3219,6 +3299,10 @@ describe('=== SUITE DE PRUEBAS OBLIGATORIAS: U-PAD BACKEND (ENTREGA 25%) ===', (
           VALUES ('ntf_l_viejo', ?, ?, 'tarea_completada', 'Viejo', '', ?, 0)
         `).run(padre.usuario.id, deviceId, viejo);
         await aviso(deviceId);
+        // La purga ya no corre en cada aviso: se ejecuta al arrancar y cada 12 h (y el listado ignora lo viejo)
+        const lista = await request(app).get('/api/notificaciones').set(auth(padre.token));
+        expect(lista.body.data.notificaciones.map((n) => n.titulo)).not.toContain('Viejo');
+        notificacionesService.purgarAntiguas();
         expect(db.prepare("SELECT COUNT(*) AS n FROM notificaciones WHERE id = 'ntf_l_viejo'").get().n).toBe(0);
       });
     });
@@ -3973,62 +4057,190 @@ describe('=== SUITE DE PRUEBAS OBLIGATORIAS: U-PAD BACKEND (ENTREGA 25%) ===', (
     const ubicar = (deviceId, metros) => request(app).post(`/api/v1/devices/${deviceId}/telemetry`).send(aMetros(metros));
     const avisos = async (token) => (await request(app).get('/api/notificaciones').set(auth(token))).body.data.notificaciones;
 
-    test('sale de la zona → un aviso «salió»; seguir fuera no repite; volver → aviso «volvió»', async () => {
+    // El cambio de estado se confirma con 2 lecturas seguidas en el lado nuevo
+    const ubicarVarias = async (deviceId, lista) => { for (const m of lista) await ubicar(deviceId, m); };
+    const crearHijo = async (token, nombre) => {
+      const code = String(crypto.randomInt(100000, 1000000));
+      const deviceId = `dev_w_${crypto.randomUUID().slice(0, 8)}`;
+      await request(app).post('/api/v1/devices/pairing/create').send({ code, deviceId });
+      expect((await request(app).post('/api/devices/pairing/link').set(auth(token)).send({ code, childName: nombre })).status).toBe(201);
+      return deviceId;
+    };
+
+    test('sale de la zona → un aviso «salió»; seguir fuera no repite; volver → aviso «volvió» (2 lecturas cada vez)', async () => {
       const { token, deviceId } = await preparar();
       expect((await fijarZona(token, deviceId)).status).toBe(200);
 
       expect((await ubicar(deviceId, 20)).body.data.zona).toBe('dentro');
       expect(await avisos(token)).toHaveLength(0);
 
-      const fuera = await ubicar(deviceId, 300);
+      // Una sola lectura fuera no basta
+      expect((await ubicar(deviceId, 300)).body.data.zona).toBe('dentro');
+      expect(await avisos(token)).toHaveLength(0);
+      const fuera = await ubicar(deviceId, 305);
       expect(fuera.status).toBe(200);
       expect(fuera.body.data.zona).toBe('fuera');
       let lista = await avisos(token);
       expect(lista).toHaveLength(1);
-      expect(lista[0]).toMatchObject({ tipo: 'zona_salida', titulo: 'Lucía salió de la zona segura', leida: false });
+      expect(lista[0]).toMatchObject({ tipo: 'zona_salida', titulo: 'Lucía salió de la zona segura', leida: false, deviceId });
       expect(lista[0].descripcion).toMatch(/Está a 30\d m del centro de la zona \(radio de 100 m\)/);
 
-      await ubicar(deviceId, 320);
-      await ubicar(deviceId, 400);
+      await ubicarVarias(deviceId, [320, 400]);
       expect(await avisos(token)).toHaveLength(1);
 
-      await ubicar(deviceId, 50);
+      await ubicarVarias(deviceId, [50, 40]);
       lista = await avisos(token);
       expect(lista).toHaveLength(2);
       expect(lista[0]).toMatchObject({ tipo: 'zona_regreso', titulo: 'Lucía volvió a la zona segura' });
     });
 
-    test('el borde (radio a radio + 10 m) no genera avisos de ida y vuelta', async () => {
+    test('un salto suelto del GPS no avisa: la lectura fuera se descarta si la siguiente vuelve dentro', async () => {
       const { token, deviceId } = await preparar();
       await fijarZona(token, deviceId);
-      await ubicar(deviceId, 50);
-      for (const metros of [105, 98, 108, 101]) await ubicar(deviceId, metros);
+      await ubicarVarias(deviceId, [30, 400, 30, 400, 30]);
       expect(await avisos(token)).toHaveLength(0);
-
-      await ubicar(deviceId, 115); // sale
-      for (const metros of [105, 112, 103]) await ubicar(deviceId, metros); // sigue fuera (no bajó del radio)
-      const lista = await avisos(token);
-      expect(lista.map((a) => a.tipo)).toEqual(['zona_salida']);
     });
 
-    test('sin zona no hay avisos; cambiar la zona reinicia el estado y la primera lectura fuera avisa', async () => {
+    test('el borde (radio a radio + margen) no genera avisos de ida y vuelta', async () => {
+      const { token, deviceId } = await preparar();
+      await fijarZona(token, deviceId); // radio 100 → margen 20 m
+      await ubicar(deviceId, 50);
+      await ubicarVarias(deviceId, [105, 98, 118, 101]);
+      expect(await avisos(token)).toHaveLength(0);
+
+      await ubicarVarias(deviceId, [130, 135]); // sale
+      await ubicarVarias(deviceId, [105, 112, 103]); // sigue fuera: no bajó del radio
+      expect((await avisos(token)).map((a) => a.tipo)).toEqual(['zona_salida']);
+    });
+
+    test('el margen crece con el radio: 20 % del radio, mínimo 10 m', async () => {
+      const { margenSalidaZona } = await import('../src/services/deviceService.js');
+      expect(margenSalidaZona(20)).toBe(10);
+      expect(margenSalidaZona(50)).toBe(10);
+      expect(margenSalidaZona(100)).toBe(20);
+      expect(margenSalidaZona(200)).toBe(40);
+    });
+
+    test('una lectura menos precisa que el radio se ignora', async () => {
+      const { token, deviceId } = await preparar();
+      await fijarZona(token, deviceId, 50);
+      await ubicar(deviceId, 10);
+      for (let i = 0; i < 3; i++) {
+        const r = await request(app).post(`/api/v1/devices/${deviceId}/telemetry`).send({ ...aMetros(500), accuracy: 400 });
+        expect(r.status).toBe(200);
+        expect(r.body.data.zona).toBe('dentro');
+      }
+      expect(await avisos(token)).toHaveLength(0);
+      // Con buena precisión sí cuenta
+      for (let i = 0; i < 2; i++) await request(app).post(`/api/v1/devices/${deviceId}/telemetry`).send({ ...aMetros(500), accuracy: 8 });
+      expect((await avisos(token)).map((a) => a.tipo)).toEqual(['zona_salida']);
+      // accuracy inválida
+      const mala = await request(app).post(`/api/v1/devices/${deviceId}/telemetry`).send({ ...aMetros(10), accuracy: -3 });
+      expect(mala.status).toBe(400);
+      expect(mala.body.errors.code).toBe('UBICACION_INVALIDA');
+    });
+
+    test('sin zona no hay avisos; si el niño ya está fuera al fijar la zona avisa «está fuera»; quitar la zona detiene todo', async () => {
       const { token, deviceId } = await preparar();
       expect((await ubicar(deviceId, 5000)).body.data.zona).toBeNull();
       expect(await avisos(token)).toHaveLength(0);
 
       await fijarZona(token, deviceId);
-      await ubicar(deviceId, 500);
-      expect((await avisos(token)).map((a) => a.tipo)).toEqual(['zona_salida']);
+      await ubicarVarias(deviceId, [500, 505]);
+      let lista = await avisos(token);
+      expect(lista.map((a) => a.tipo)).toEqual(['zona_salida']);
+      expect(lista[0].titulo).toBe('Lucía está fuera de la zona segura');
 
-      // Nueva zona (más grande): el estado se reinicia; dentro de la nueva no avisa «volvió»
-      await fijarZona(token, deviceId, 200);
-      await ubicar(deviceId, 150);
+      // Cambia el centro: el estado se reinicia y estando dentro de la zona nueva no hay «volvió»
+      await request(app).put(`/api/devices/${deviceId}/zona-segura`).set(auth(token))
+        .send({ latitude: aMetros(300).latitude, longitude: CENTRO.longitude, radio: 100 });
+      await ubicarVarias(deviceId, [310, 300]);
       expect((await avisos(token)).map((a) => a.tipo)).toEqual(['zona_salida']);
 
       // Quitar la zona: nada más
       await request(app).put(`/api/devices/${deviceId}/zona-segura`).set(auth(token)).send({ zonaSegura: null });
-      await ubicar(deviceId, 5000);
+      await ubicarVarias(deviceId, [5000, 5000]);
       expect(await avisos(token)).toHaveLength(1);
+    });
+
+    test('guardar otra vez la misma zona (o cambiar solo el radio) con el niño fuera no repite «salió»', async () => {
+      const { token, deviceId } = await preparar();
+      await fijarZona(token, deviceId);
+      await ubicarVarias(deviceId, [20, 300, 305]);
+      expect(await avisos(token)).toHaveLength(1);
+
+      await fijarZona(token, deviceId, 100); // mismo centro y radio
+      await ubicarVarias(deviceId, [310, 320]);
+      await fijarZona(token, deviceId, 150); // solo cambia el radio: sigue fuera
+      await ubicarVarias(deviceId, [330, 340]);
+      expect((await avisos(token)).map((a) => a.tipo)).toEqual(['zona_salida']);
+
+      // Agrandar el radio con el niño dentro del nuevo círculo lo deja dentro, sin aviso, y salir de nuevo avisa
+      await fijarZona(token, deviceId, 200);
+      await ubicarVarias(deviceId, [150, 150, 400, 400]);
+      expect((await avisos(token)).map((a) => a.tipo)).toEqual(['zona_salida', 'zona_regreso', 'zona_salida'].reverse());
+    });
+
+    test('un padre con dos hijos: cada uno avisa por separado y otro padre no ve los avisos', async () => {
+      const { token, deviceId } = await preparar('Lucía');
+      const segundo = await crearHijo(token, 'Mateo');
+      await fijarZona(token, deviceId);
+      await fijarZona(token, segundo);
+      await ubicarVarias(deviceId, [20, 20]);
+      await ubicarVarias(segundo, [20, 600, 600]);
+      const lista = await avisos(token);
+      expect(lista).toHaveLength(1);
+      expect(lista[0]).toMatchObject({ titulo: 'Mateo salió de la zona segura', deviceId: segundo, nombreHijo: 'Mateo' });
+
+      const otro = await preparar('Ana');
+      expect(await avisos(otro.token)).toHaveLength(0);
+    });
+
+    test('revincular el teléfono a otro padre no hereda la zona, la ubicación ni el estado del anterior', async () => {
+      const { token, deviceId } = await preparar('Lucía');
+      await fijarZona(token, deviceId);
+      await ubicarVarias(deviceId, [20, 400, 400]);
+      expect(await avisos(token)).toHaveLength(1);
+
+      // El teléfono genera un código nuevo y lo vincula otro padre
+      const otro = await request(app).post('/api/auth/register').send({
+        nombre: 'Otro tutor', email: `test-${TIMESTAMP}-w2-${crypto.randomUUID().slice(0, 8)}@upad.test`,
+        password: passwordGenerada(), rol: 'tutor',
+      });
+      const tokenOtro = otro.body.data.token;
+      const code = String(crypto.randomInt(100000, 1000000));
+      await request(app).post('/api/v1/devices/pairing/create').send({ code, deviceId });
+      expect((await request(app).post('/api/devices/pairing/link').set(auth(tokenOtro)).send({ code, childName: 'Pedro' })).status).toBe(201);
+
+      const hijos = (await request(app).get('/api/devices').set(auth(tokenOtro))).body.data;
+      const hijo = hijos.find((h) => h.deviceId === deviceId);
+      expect(hijo.zonaSegura).toBeNull();
+      expect(hijo.lastLatitude).toBeNull();
+      expect(hijo.ubicacionActualizadaEn).toBeNull();
+
+      await ubicarVarias(deviceId, [5000, 5000]);
+      expect(await avisos(tokenOtro)).toHaveLength(0);
+    });
+
+    test('desvincular borra los avisos del hijo; los de más de 30 días no se listan y se purgan', async () => {
+      const { token, deviceId } = await preparar();
+      await fijarZona(token, deviceId);
+      await ubicarVarias(deviceId, [20, 400, 400]);
+      expect(await avisos(token)).toHaveLength(1);
+
+      // Un aviso viejo se inserta a mano: no se lista aunque siga en la base
+      const { db } = await import('../src/config/database.js');
+      const viejo = new Date(Date.now() - 31 * 24 * 60 * 60 * 1000).toISOString();
+      const padre = db.prepare('SELECT parent_id FROM child_devices WHERE device_id = ?').get(deviceId).parent_id;
+      db.prepare(`INSERT INTO notificaciones (id, padreId, deviceId, tipo, titulo, descripcion, creadoEn, leida)
+        VALUES ('ntf_viejo_w', ?, ?, 'zona_salida', 'Viejo', '', ?, 0)`).run(padre, deviceId, viejo);
+      const lista = await avisos(token);
+      expect(lista.map((a) => a.titulo)).not.toContain('Viejo');
+      expect(notificacionesService.purgarAntiguas()).toBeGreaterThanOrEqual(1);
+      expect(db.prepare("SELECT 1 FROM notificaciones WHERE id = 'ntf_viejo_w'").get()).toBeUndefined();
+
+      expect((await request(app).delete(`/api/devices/${deviceId}`).set(auth(token))).status).toBe(200);
+      expect(await avisos(token)).toHaveLength(0);
     });
 
     test('el teléfono del niño no puede enviar avisos de zona (los crea solo el servidor)', async () => {

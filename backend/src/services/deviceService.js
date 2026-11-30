@@ -13,8 +13,12 @@ const REGEX_CODIGO = /^\d{6}$/;
 /** Radio permitido de la zona segura, en metros (punto 4 del docente: 200 m como máximo). */
 export const RADIO_ZONA_MIN = 20;
 export const RADIO_ZONA_MAX = 200;
-// Margen contra el ruido del GPS en el borde: se avisa la salida pasado el radio + 10 m y el regreso por debajo del radio
+// Margen contra el ruido del GPS en el borde: se avisa la salida pasado el radio + margen y el regreso por debajo del radio.
+// El margen crece con el radio (20 % del radio, mínimo 10 m): en una zona de 20 m el GPS de un teléfono ya varía varios metros.
 export const MARGEN_SALIDA_ZONA = 10;
+export const margenSalidaZona = (radio) => Math.max(MARGEN_SALIDA_ZONA, Math.round(Number(radio) * 0.2));
+// Lecturas seguidas en el lado nuevo que hacen falta para dar por cierto un cambio (evita avisos por un salto suelto del GPS)
+export const LECTURAS_PARA_CONFIRMAR = 2;
 
 /** Distancia en metros entre dos coordenadas (fórmula del haversine). */
 export const distanciaMetros = (lat1, lng1, lat2, lng2) => {
@@ -26,12 +30,26 @@ export const distanciaMetros = (lat1, lng1, lat2, lng2) => {
 };
 
 /**
- * Compara la ubicación nueva con la zona segura y avisa al padre solo cuando el niño cambia de estado
- * (dentro → fuera: «salió»; fuera → dentro: «volvió»). Devuelve 'dentro', 'fuera' o null si no hay zona.
+ * Estado de una ubicación respecto a la zona: 1 fuera (más allá del radio + margen), 0 dentro (hasta el radio)
+ * o null en la franja intermedia, donde no se cambia nada.
  */
-const revisarZonaSegura = (deviceId, latitude, longitude) => {
+const ladoDeLaZona = (distancia, radio) => {
+  if (distancia > radio + margenSalidaZona(radio)) return 1;
+  if (distancia <= radio) return 0;
+  return null;
+};
+
+/**
+ * Compara la ubicación nueva con la zona segura y avisa al padre solo cuando el niño cambia de estado
+ * (dentro → fuera: «salió»; fuera → dentro: «volvió»). El cambio se da por cierto tras LECTURAS_PARA_CONFIRMAR lecturas
+ * seguidas en el lado nuevo, y el estado y el aviso se guardan juntos. Una lectura con `accuracy` peor que el radio
+ * se ignora. Devuelve 'dentro', 'fuera' o null si no hay zona.
+ * Debe llamarse dentro de la transacción de registrarUbicacion.
+ */
+const revisarZonaSegura = (deviceId, latitude, longitude, accuracy = null) => {
   const hijo = db.prepare(`
-    SELECT parent_id, child_name, zona_lat, zona_lng, zona_radio, fuera_de_zona FROM child_devices WHERE device_id = ?
+    SELECT parent_id, child_name, zona_lat, zona_lng, zona_radio, fuera_de_zona, zona_confirmaciones
+    FROM child_devices WHERE device_id = ?
   `).get(deviceId);
   if (!hijo || hijo.zona_lat === null || hijo.zona_lng === null || hijo.zona_radio === null) return null;
 
@@ -39,31 +57,51 @@ const revisarZonaSegura = (deviceId, latitude, longitude) => {
   const radio = Number(hijo.zona_radio);
   const estaba = hijo.fuera_de_zona === null ? null : Number(hijo.fuera_de_zona);
   const nombre = hijo.child_name || 'Tu hijo';
+  const estadoActual = estaba === 1 ? 'fuera' : 'dentro';
 
-  if (distancia > radio + MARGEN_SALIDA_ZONA) {
-    if (estaba !== 1) {
-      db.prepare('UPDATE child_devices SET fuera_de_zona = 1 WHERE device_id = ?').run(deviceId);
-      notificacionesService.crearDelServidor(deviceId, hijo.parent_id, {
-        tipo: 'zona_salida',
-        titulo: `${nombre} salió de la zona segura`,
-        descripcion: `Está a ${distancia} m del centro de la zona (radio de ${radio} m).`,
-      });
-    }
-    return 'fuera';
+  // Una lectura menos precisa que el radio no dice si está dentro o fuera
+  if (accuracy !== null && accuracy > radio) return estadoActual;
+
+  const lado = ladoDeLaZona(distancia, radio);
+  if (lado === null) {
+    // Franja entre el radio y el margen: se mantiene el estado y se descarta una confirmación a medias
+    if (Number(hijo.zona_confirmaciones) !== 0) db.prepare('UPDATE child_devices SET zona_confirmaciones = 0 WHERE device_id = ?').run(deviceId);
+    return estadoActual;
   }
-  if (distancia <= radio) {
-    if (estaba === 1) {
-      notificacionesService.crearDelServidor(deviceId, hijo.parent_id, {
-        tipo: 'zona_regreso',
-        titulo: `${nombre} volvió a la zona segura`,
-        descripcion: `Está a ${distancia} m del centro de la zona (radio de ${radio} m).`,
-      });
-    }
-    if (estaba !== 0) db.prepare('UPDATE child_devices SET fuera_de_zona = 0 WHERE device_id = ?').run(deviceId);
+  if (lado === estaba) {
+    if (Number(hijo.zona_confirmaciones) !== 0) db.prepare('UPDATE child_devices SET zona_confirmaciones = 0 WHERE device_id = ?').run(deviceId);
+    return lado === 1 ? 'fuera' : 'dentro';
+  }
+  // Primera lectura dentro de una zona recién fijada: es el estado inicial, no un regreso
+  if (estaba === null && lado === 0) {
+    db.prepare('UPDATE child_devices SET fuera_de_zona = 0, zona_confirmaciones = 0 WHERE device_id = ?').run(deviceId);
     return 'dentro';
   }
-  // Entre el radio y el margen: se mantiene el estado anterior
-  return estaba === 1 ? 'fuera' : 'dentro';
+
+  const confirmaciones = Number(hijo.zona_confirmaciones) + 1;
+  if (confirmaciones < LECTURAS_PARA_CONFIRMAR) {
+    db.prepare('UPDATE child_devices SET zona_confirmaciones = ? WHERE device_id = ?').run(confirmaciones, deviceId);
+    return estadoActual;
+  }
+
+  // Cambio confirmado: el aviso y el nuevo estado se guardan juntos (si falla el aviso, se reintenta en la próxima lectura)
+  const detalle = `Está a ${distancia} m del centro de la zona (radio de ${radio} m).`;
+  if (lado === 1) {
+    notificacionesService.crearDelServidor(deviceId, hijo.parent_id, {
+      tipo: 'zona_salida',
+      // Sin estado anterior no se sabe si «salió»: solo que está fuera
+      titulo: estaba === null ? `${nombre} está fuera de la zona segura` : `${nombre} salió de la zona segura`,
+      descripcion: detalle,
+    });
+  } else {
+    notificacionesService.crearDelServidor(deviceId, hijo.parent_id, {
+      tipo: 'zona_regreso',
+      titulo: `${nombre} volvió a la zona segura`,
+      descripcion: detalle,
+    });
+  }
+  db.prepare('UPDATE child_devices SET fuera_de_zona = ?, zona_confirmaciones = 0 WHERE device_id = ?').run(lado, deviceId);
+  return lado === 1 ? 'fuera' : 'dentro';
 };
 
 const coordenadaValida = (valor, limite) => typeof valor === 'number' && Number.isFinite(valor) && Math.abs(valor) <= limite;
@@ -186,6 +224,13 @@ export const deviceService = {
         device_model = excluded.device_model,
         is_kiosk_active = 0,
         fuera_de_zona = NULL,
+        zona_confirmaciones = 0,
+        zona_lat = NULL,
+        zona_lng = NULL,
+        zona_radio = NULL,
+        last_latitude = NULL,
+        last_longitude = NULL,
+        ubicacion_actualizada_en = NULL,
         last_seen_at = CURRENT_TIMESTAMP
     `).run(deviceId, parentId, cleanChildName, cleanModel);
 
@@ -219,6 +264,7 @@ export const deviceService = {
     }
 
     db.prepare('DELETE FROM pairing_codes WHERE device_id = ?').run(deviceId);
+    db.prepare('DELETE FROM notificaciones WHERE deviceId = ? AND padreId = ?').run(deviceId, parentId);
     db.prepare('UPDATE rutinas SET ninoId = NULL WHERE ninoId = ?').run(deviceId);
 
     return { deviceId, desvinculado: true };
@@ -260,22 +306,32 @@ export const deviceService = {
    * Guarda la ubicación real que envía el teléfono del niño (la app Android la envía cada 5-10 s, sin token).
    * Solo se acepta para dispositivos vinculados a un tutor.
    */
-  async registrarUbicacion(deviceId, { latitude, longitude } = {}) {
+  async registrarUbicacion(deviceId, { latitude, longitude, accuracy } = {}) {
     validarCoordenadas(latitude, longitude);
-
-    const ahora = new Date().toISOString();
-    const resultado = db.prepare(`
-      UPDATE child_devices
-      SET last_latitude = ?, last_longitude = ?, ubicacion_actualizada_en = ?, last_seen_at = CURRENT_TIMESTAMP
-      WHERE device_id = ? AND parent_id IS NOT NULL
-    `).run(latitude, longitude, ahora, deviceId);
-
-    if (resultado.changes === 0) {
-      throw new AppError('Dispositivo no vinculado.', 404, { code: 'DEVICE_NOT_FOUND' });
+    if (accuracy !== undefined && accuracy !== null && (typeof accuracy !== 'number' || !Number.isFinite(accuracy) || accuracy < 0)) {
+      throw new AppError('La precisión (accuracy) debe ser un número en metros mayor o igual a 0.', 400, { code: 'UBICACION_INVALIDA' });
     }
 
-    const zona = revisarZonaSegura(deviceId, latitude, longitude);
-    return { deviceId, latitude, longitude, ubicacionActualizadaEn: ahora, zona };
+    const ahora = new Date().toISOString();
+    db.exec('BEGIN');
+    try {
+      const resultado = db.prepare(`
+        UPDATE child_devices
+        SET last_latitude = ?, last_longitude = ?, ubicacion_actualizada_en = ?, last_seen_at = CURRENT_TIMESTAMP
+        WHERE device_id = ? AND parent_id IS NOT NULL
+      `).run(latitude, longitude, ahora, deviceId);
+
+      if (resultado.changes === 0) {
+        throw new AppError('Dispositivo no vinculado.', 404, { code: 'DEVICE_NOT_FOUND' });
+      }
+
+      const zona = revisarZonaSegura(deviceId, latitude, longitude, typeof accuracy === 'number' ? accuracy : null);
+      db.exec('COMMIT');
+      return { deviceId, latitude, longitude, ubicacionActualizadaEn: ahora, zona };
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
   },
 
   /**
@@ -295,14 +351,27 @@ export const deviceService = {
       }
     }
 
-    const resultado = db.prepare(`
-      UPDATE child_devices SET zona_lat = ?, zona_lng = ?, zona_radio = ?, fuera_de_zona = NULL
-      WHERE device_id = ? AND parent_id = ?
-    `).run(quitar ? null : latitude, quitar ? null : longitude, quitar ? null : radio, deviceId, parentId);
-
-    if (resultado.changes === 0) {
+    const hijo = db.prepare(`
+      SELECT zona_lat, zona_lng, zona_radio, fuera_de_zona, last_latitude, last_longitude
+      FROM child_devices WHERE device_id = ? AND parent_id = ?
+    `).get(deviceId, parentId);
+    if (!hijo) {
       throw new AppError('No se encontró ese dispositivo entre tus hijos vinculados.', 404, { code: 'DEVICE_NOT_FOUND' });
     }
+
+    // Estado respecto a la zona: se reinicia si la zona se quita o cambia de centro. Si solo cambia el radio, se
+    // recalcula con la última ubicación conocida, sin avisar (cambiar el radio no es que el niño se mueva).
+    let fuera = null;
+    const mismoCentro = !quitar && hijo.zona_lat === latitude && hijo.zona_lng === longitude;
+    if (mismoCentro && hijo.last_latitude !== null && hijo.last_longitude !== null) {
+      const distancia = Math.round(distanciaMetros(latitude, longitude, hijo.last_latitude, hijo.last_longitude));
+      fuera = ladoDeLaZona(distancia, radio) ?? (hijo.fuera_de_zona === null ? null : Number(hijo.fuera_de_zona));
+    }
+
+    db.prepare(`
+      UPDATE child_devices SET zona_lat = ?, zona_lng = ?, zona_radio = ?, fuera_de_zona = ?, zona_confirmaciones = 0
+      WHERE device_id = ? AND parent_id = ?
+    `).run(quitar ? null : latitude, quitar ? null : longitude, quitar ? null : radio, fuera, deviceId, parentId);
 
     return { deviceId, zonaSegura: quitar ? null : { latitude, longitude, radio } };
   },

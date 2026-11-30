@@ -64,8 +64,8 @@ export const deviceController = {
 
   async telemetria(req, res, next) {
     try {
-      const { latitude, longitude } = req.body || {};
-      const resultado = await deviceService.registrarUbicacion(req.params.deviceId, { latitude, longitude });
+      const { latitude, longitude, accuracy } = req.body || {};
+      const resultado = await deviceService.registrarUbicacion(req.params.deviceId, { latitude, longitude, accuracy });
       return sendSuccess(res, 200, 'Ubicación registrada', resultado);
     } catch (error) {
       next(error);

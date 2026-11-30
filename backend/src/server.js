@@ -20,6 +20,7 @@ const { default: app } = await import('./app.js');
 const { DB_PATH } = await import('./config/database.js');
 const { descripcionPersistencia } = await import('./config/persistencia.js');
 const { backupService, INTERVALO_BACKUP_AUTOMATICO_MS } = await import('./services/backupService.js');
+const { notificacionesService } = await import('./services/notificacionesService.js');
 
 const PORT = process.env.PORT || 3000;
 
@@ -51,4 +52,15 @@ server.listen(PORT, '0.0.0.0', 4096, () => {
   };
   setTimeout(backupAutomatico, 3000);
   setInterval(backupAutomatico, INTERVALO_BACKUP_AUTOMATICO_MS);
+
+  // Avisos de más de 30 días: se borran al arrancar y cada 12 h
+  const purgarAvisos = () => {
+    try {
+      notificacionesService.purgarAntiguas();
+    } catch (e) {
+      console.error(`[U-Pad Avisos] Error al purgar avisos antiguos: ${e.message}`);
+    }
+  };
+  purgarAvisos();
+  setInterval(purgarAvisos, INTERVALO_BACKUP_AUTOMATICO_MS);
 });

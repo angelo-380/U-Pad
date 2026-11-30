@@ -290,6 +290,8 @@ export function asegurarColumnasChildDevices(conexion) {
     ['zona_radio', 'INTEGER'],
     // Estado respecto a la zona segura para avisar al padre solo en los cambios: 1 fuera, 0 dentro, NULL sin calcular
     ['fuera_de_zona', 'INTEGER'],
+    // Lecturas seguidas en el lado contrario al estado guardado (se confirma el cambio al llegar a 2)
+    ['zona_confirmaciones', 'INTEGER NOT NULL DEFAULT 0'],
   ];
   for (const [nombre, tipo] of columnas) {
     if (!existentes.has(nombre)) {

@@ -35,6 +35,12 @@ export const notificacionesService = {
     return this.guardar(deviceId, dispositivo.parent_id, { tipo, titulo: tituloLimpio, descripcion });
   },
 
+  /** Borra los avisos de más de 30 días (al arrancar y cada 12 h; ya no se hace en cada aviso nuevo). */
+  purgarAntiguas() {
+    const limite = new Date(Date.now() - DIAS_RETENCION * 24 * 60 * 60 * 1000).toISOString();
+    return Number(db.prepare('DELETE FROM notificaciones WHERE creadoEn < ?').run(limite).changes);
+  },
+
   /** Aviso creado por el servidor (salida o regreso a la zona segura) para el padre indicado. */
   crearDelServidor(deviceId, padreId, { tipo, titulo, descripcion }) {
     if (!TIPOS_SERVIDOR.includes(tipo)) throw new Error(`Tipo de aviso del servidor no válido: ${tipo}`);
@@ -42,11 +48,6 @@ export const notificacionesService = {
   },
 
   guardar(deviceId, padreId, { tipo, titulo, descripcion }) {
-
-    // Limpieza: los avisos de más de 30 días se borran
-    const limite = new Date(Date.now() - DIAS_RETENCION * 24 * 60 * 60 * 1000).toISOString();
-    db.prepare('DELETE FROM notificaciones WHERE creadoEn < ?').run(limite);
-
     const notificacion = {
       id: `ntf_${Date.now().toString(16)}_${crypto.randomBytes(4).toString('hex')}`,
       padreId,
@@ -78,19 +79,17 @@ export const notificacionesService = {
       fechaDesde = new Date(ms).toISOString();
     }
 
-    const filas = fechaDesde
-      ? db.prepare(`
-          SELECT n.*, d.child_name AS nombreHijo FROM notificaciones n
-          LEFT JOIN child_devices d ON d.device_id = n.deviceId
-          WHERE n.padreId = ? AND n.creadoEn > ? ORDER BY n.creadoEn DESC LIMIT ${MAX_LISTADO}
-        `).all(padreId, fechaDesde)
-      : db.prepare(`
-          SELECT n.*, d.child_name AS nombreHijo FROM notificaciones n
-          LEFT JOIN child_devices d ON d.device_id = n.deviceId
-          WHERE n.padreId = ? ORDER BY n.creadoEn DESC LIMIT ${MAX_LISTADO}
-        `).all(padreId);
+    // Solo los avisos de los últimos 30 días, aunque la purga todavía no los haya borrado
+    const limite = new Date(Date.now() - DIAS_RETENCION * 24 * 60 * 60 * 1000).toISOString();
+    const desdeEfectivo = fechaDesde && fechaDesde > limite ? fechaDesde : limite;
 
-    const noLeidas = Number(db.prepare('SELECT COUNT(*) AS n FROM notificaciones WHERE padreId = ? AND leida = 0').get(padreId).n);
+    const filas = db.prepare(`
+      SELECT n.*, d.child_name AS nombreHijo FROM notificaciones n
+      LEFT JOIN child_devices d ON d.device_id = n.deviceId AND d.parent_id = n.padreId
+      WHERE n.padreId = ? AND n.creadoEn > ? ORDER BY n.creadoEn DESC LIMIT ${MAX_LISTADO}
+    `).all(padreId, desdeEfectivo);
+
+    const noLeidas = Number(db.prepare('SELECT COUNT(*) AS n FROM notificaciones WHERE padreId = ? AND leida = 0 AND creadoEn > ?').get(padreId, limite).n);
 
     return {
       notificaciones: filas.map(({ padreId: _p, leida, ...n }) => ({ ...n, nombreHijo: n.nombreHijo || null, leida: Boolean(leida) })),
