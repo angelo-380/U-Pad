@@ -15,6 +15,7 @@ import {
   ExternalLink,
 } from 'lucide-react';
 import { devicesService } from '../../services/devicesService.js';
+import { notificacionesService } from '../../services/notificacionesService.js';
 import { useLanguage } from '../../context/LanguageContext.jsx';
 import { useToast } from '../../context/ToastContext.jsx';
 
@@ -26,6 +27,8 @@ const UBICACION_DESACTUALIZADA_MS = 2 * 60_000;
 const RADIO_MIN = 20;
 const RADIO_MAX = 200;
 const RADIO_POR_DEFECTO = 100;
+// Igual que el servidor: se avisa la salida pasado el radio + margen (20 % del radio, mínimo 10 m) y el regreso dentro del radio
+const margenSalida = (radio) => Math.max(10, Math.round(radio * 0.2));
 
 /** Distancia en metros entre dos coordenadas (fórmula de Haversine). */
 const distanciaMetros = (a, b) => {
@@ -55,6 +58,7 @@ export const GpsPage = () => {
   const [ahora, setAhora] = useState(Date.now());
   const [radio, setRadio] = useState(RADIO_POR_DEFECTO);
   const [guardandoZona, setGuardandoZona] = useState(false);
+  const [avisos, setAvisos] = useState([]);
 
   const cargarHijos = useCallback(async ({ silencioso = false } = {}) => {
     if (!silencioso) setActualizando(true);
@@ -63,6 +67,8 @@ export const GpsPage = () => {
       const hijosValidos = Array.isArray(lista) ? lista : [];
       setHijos(hijosValidos);
       setError(null);
+      // Avisos de seguridad del servidor (salida y regreso de la zona segura); si fallan, la página sigue funcionando
+      notificacionesService.listar().then(setAvisos).catch(() => {});
       setSeleccionadoId((actual) =>
         hijosValidos.some((h) => idDe(h) === actual) ? actual : idDe(hijosValidos[0]) || ''
       );
@@ -112,10 +118,14 @@ export const GpsPage = () => {
   };
 
   const distanciaAZona = ubicacion && zona ? Math.round(distanciaMetros(ubicacion, zona)) : null;
-  const dentroDeZona = distanciaAZona !== null && distanciaAZona <= zona.radio;
+  // Fuera = más allá del radio + margen (como el servidor); entre el radio y el margen no se cambia el estado
+  const fueraDeZona = distanciaAZona !== null && distanciaAZona > zona.radio + margenSalida(zona.radio);
+  const avisosDelHijo = avisos.filter((a) => a.tipo?.startsWith('zona_') && a.deviceId === seleccionadoId).slice(0, 10);
 
   const guardarZona = async (centro) => {
     if (!hijo || !centro) return;
+    // Fijar el centro con una ubicación vieja deja la zona en un lugar equivocado
+    if (centro === ubicacion && desactualizada && !window.confirm(t('gps_zone_stale_confirm'))) return;
     try {
       setGuardandoZona(true);
       await devicesService.guardarZonaSegura(idDe(hijo), { latitude: centro.latitude, longitude: centro.longitude, radio });
@@ -256,10 +266,10 @@ export const GpsPage = () => {
             <div className="bg-white rounded-2xl p-4 border border-tea-border shadow-soft-xs flex items-center gap-3">
               <span
                 className={`w-11 h-11 rounded-xl flex items-center justify-center flex-shrink-0 ${
-                  distanciaAZona === null ? 'bg-slate-100 text-slate-500' : dentroDeZona ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'
+                  distanciaAZona === null ? 'bg-slate-100 text-slate-500' : !fueraDeZona ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'
                 }`}
               >
-                {distanciaAZona !== null && !dentroDeZona ? <ShieldAlert className="w-5 h-5" /> : <ShieldCheck className="w-5 h-5" />}
+                {fueraDeZona ? <ShieldAlert className="w-5 h-5" /> : <ShieldCheck className="w-5 h-5" />}
               </span>
               <div className="min-w-0">
                 <p className="text-[11px] font-bold text-tea-subtle uppercase tracking-wider">{t('gps_zone')}</p>
@@ -268,7 +278,7 @@ export const GpsPage = () => {
                     ? t('gps_zone_none')
                     : distanciaAZona === null
                       ? `${t('gps_zone_radius')}: ${zona.radio} m`
-                      : dentroDeZona
+                      : !fueraDeZona
                         ? t('gps_inside')
                         : `${t('gps_outside')} · ${distanciaAZona} m`}
                 </p>
@@ -380,7 +390,7 @@ export const GpsPage = () => {
                 )}
               </div>
 
-              {zona && distanciaAZona !== null && !dentroDeZona && (
+              {zona && fueraDeZona && (
                 <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 flex items-start gap-2" role="alert">
                   <AlertTriangle className="w-4 h-4 flex-shrink-0 mt-0.5" />
                   <span>
@@ -389,6 +399,41 @@ export const GpsPage = () => {
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Avisos de seguridad que el servidor generó para este hijo */}
+          <div className="bg-white rounded-3xl p-6 border border-tea-border shadow-soft-xs space-y-3">
+            <div>
+              <h2 className="text-base font-extrabold text-tea-text flex items-center gap-2">
+                <ShieldAlert className="w-5 h-5 text-brand-600" />
+                {t('gps_alerts_title')}
+              </h2>
+              <p className="text-xs text-tea-muted mt-1">{t('gps_alerts_desc')}</p>
+            </div>
+            {avisosDelHijo.length === 0 ? (
+              <p className="text-xs text-tea-muted">{t('gps_alerts_empty')}</p>
+            ) : (
+              <ul className="divide-y divide-tea-border">
+                {avisosDelHijo.map((a) => (
+                  <li key={a.id} className="py-2.5 flex items-start gap-3">
+                    <span
+                      className={`mt-0.5 w-8 h-8 rounded-lg flex items-center justify-center flex-shrink-0 ${
+                        a.tipo === 'zona_salida' ? 'bg-rose-50 text-rose-600' : 'bg-emerald-50 text-emerald-600'
+                      }`}
+                    >
+                      {a.tipo === 'zona_salida' ? <ShieldAlert className="w-4 h-4" /> : <ShieldCheck className="w-4 h-4" />}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-sm font-bold text-tea-text">{a.titulo}</p>
+                      <p className="text-xs text-tea-muted">{a.descripcion}</p>
+                      <p className="text-[11px] text-tea-subtle mt-0.5">
+                        {new Date(a.creadoEn).toLocaleString(language === 'en' ? 'en-US' : 'es-PE')}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         </>
       )}

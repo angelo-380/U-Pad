@@ -285,6 +285,10 @@ export const TRANSLATIONS = {
     gps_zone_removed: 'Zona segura quitada',
     gps_zone_error: 'No se pudo guardar la zona segura.',
     gps_outside_alert: 'Tu hijo está fuera de la zona segura',
+    gps_zone_stale_confirm: 'La última ubicación del niño es antigua y puede no ser la actual. ¿Fijar la zona segura aquí de todos modos?',
+    gps_alerts_title: 'Avisos de seguridad',
+    gps_alerts_desc: 'Se avisa cuando el niño sale o vuelve a la zona segura, tras dos ubicaciones seguidas en el lado nuevo. El aviso también llega a la app del tutor.',
+    gps_alerts_empty: 'Todavía no hay avisos de este hijo.',
 
     // Developer Center: todas las rutinas y paginación
     dev_tab_routines: 'Rutinas',
@@ -808,6 +812,10 @@ export const TRANSLATIONS = {
     gps_zone_removed: 'Safe zone removed',
     gps_zone_error: 'The safe zone could not be saved.',
     gps_outside_alert: 'Your child is outside the safe zone',
+    gps_zone_stale_confirm: "The child's last location is old and may not be current. Set the safe zone here anyway?",
+    gps_alerts_title: 'Safety alerts',
+    gps_alerts_desc: 'You are alerted when the child leaves or returns to the safe zone, after two consecutive locations on the new side. The alert also reaches the guardian app.',
+    gps_alerts_empty: 'There are no alerts for this child yet.',
 
     // Developer Center: all routines and pagination
     dev_tab_routines: 'Routines',

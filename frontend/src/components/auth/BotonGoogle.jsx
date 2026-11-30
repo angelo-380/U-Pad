@@ -9,6 +9,9 @@ import { useLanguage } from '../../context/LanguageContext.jsx';
  */
 const GSI_SRC = 'https://accounts.google.com/gsi/client';
 let cargaScript = null;
+// Client ID con el que ya se inicializó Google, y la función que debe recibir la credencial (la del botón montado)
+let clienteInicializado = null;
+let callbackActual = null;
 
 const cargarGoogle = () => {
   if (window.google?.accounts?.id) return Promise.resolve(window.google);
@@ -32,11 +35,10 @@ const cargarGoogle = () => {
 export const BotonGoogle = ({ onCredential, texto = 'continue_with', disabled = false, onError }) => {
   const { t, language } = useLanguage();
   const contenedor = useRef(null);
-  const callbackRef = useRef(onCredential);
   const [clientId, setClientId] = useState(undefined); // undefined = cargando; null = no configurado
   const [falloCarga, setFalloCarga] = useState(false);
 
-  callbackRef.current = onCredential;
+  callbackActual = onCredential;
 
   useEffect(() => {
     let activo = true;
@@ -49,20 +51,26 @@ export const BotonGoogle = ({ onCredential, texto = 'continue_with', disabled = 
     };
   }, []);
 
+  // Google se inicializa UNA sola vez por client ID (volver a llamar a initialize() genera avisos en la consola y
+  // pierde el callback anterior); el callback siempre llama a la versión más reciente de onCredential.
+  // Después se dibuja el botón, que sí se repinta al cambiar de idioma o de texto.
   useEffect(() => {
     if (!clientId || !contenedor.current) return undefined;
     let activo = true;
     cargarGoogle()
       .then((google) => {
         if (!activo || !contenedor.current) return;
-        google.accounts.id.initialize({
-          client_id: clientId,
-          callback: (respuesta) => {
-            if (respuesta?.credential) callbackRef.current?.(respuesta.credential);
-          },
-          ux_mode: 'popup',
-          cancel_on_tap_outside: true,
-        });
+        if (clienteInicializado !== clientId) {
+          google.accounts.id.initialize({
+            client_id: clientId,
+            callback: (respuesta) => {
+              if (respuesta?.credential) callbackActual?.(respuesta.credential);
+            },
+            ux_mode: 'popup',
+            cancel_on_tap_outside: true,
+          });
+          clienteInicializado = clientId;
+        }
         contenedor.current.innerHTML = '';
         google.accounts.id.renderButton(contenedor.current, {
           type: 'standard',

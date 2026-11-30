@@ -52,7 +52,9 @@ export const RegisterPage = () => {
       navigate('/', { replace: true });
     } catch (err) {
       // La credencial de Google caduca (1 h): si ya no sirve, hay que volver a elegir la cuenta
-      if (err?.data?.errors?.code === 'GOOGLE_TOKEN_INVALIDO') cancelarRegistroGoogle();
+      // o si la cuenta ya existe (otra pestaña la registró): se vuelve al formulario y se puede entrar con Google
+      const codigo = err?.data?.errors?.code;
+      if (['GOOGLE_TOKEN_INVALIDO', 'GOOGLE_YA_REGISTRADO', 'EMAIL_ALREADY_EXISTS'].includes(codigo)) cancelarRegistroGoogle();
       setError(mensajeDeError(err, t, t('register_error')));
     } finally {
       setLoading(false);
